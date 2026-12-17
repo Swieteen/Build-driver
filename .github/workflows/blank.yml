@@ -1,0 +1,397 @@
+# Build Turnip, Mesa's open-source Vulkan driver for Adreno GPUs, as a GPU-driver
+# zip for Cherry Native (Settings > GPU driver > Install... > Pick a zip...).
+#
+# Written for a Poco F1 (Adreno 630) on Android 10. The driver is compiled against
+# the Android 10 (API 29) libraries, and the build then checks that it imports
+# nothing newer than that.
+#
+# How to use
+#   1. Save this file as .github/workflows/build-turnip.yml in a GitHub repository
+#      you own (a new empty one is fine).
+#   2. Open the Actions tab, pick "Build Turnip", press "Run workflow".
+#   3. Take the zip from the Releases page of that repository. The artifact of the
+#      run works too: its download already is the driver zip, do not unzip it.
+#
+# Each step of this file was tested on its own: the input checks, picking the Mesa
+# tag, the meson options, the symbol check, the zip with its meta.json, and installing
+# that zip with Cherry Native's own unpacker. Not tested: a full run on GitHub (the
+# NDK and Mesa could not be downloaded where this was written) and the driver on a
+# phone. If a run fails, the "meson-log" artifact holds the reason.
+
+name: Build Turnip
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Mesa tag, branch or full commit SHA (latest-stable = newest mesa-X.Y.Z tag)"
+        type: string
+        default: latest-stable
+      api_level:
+        description: "Android API level to build for (29 = Android 10)"
+        type: string
+        default: "29"
+      ndk:
+        description: "NDK release name, as in android-ndk-NAME-linux.zip"
+        type: string
+        default: r29
+      extra_meson_args:
+        description: "Extra arguments for meson setup (optional)"
+        type: string
+        default: ""
+      publish_release:
+        description: "Also publish the zip as a GitHub Release"
+        type: boolean
+        default: true
+
+env:
+  MESA_URL: https://gitlab.freedesktop.org/mesa/mesa.git
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  turnip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    steps:
+      - name: Check inputs
+        env:
+          IN_MESA_REF: ${{ inputs.mesa_ref }}
+          IN_API: ${{ inputs.api_level }}
+          IN_NDK: ${{ inputs.ndk }}
+        run: |
+          if ! [[ "$IN_MESA_REF" =~ ^[A-Za-z0-9._/-]+$ ]]; then
+            echo "::error::mesa_ref may only hold letters, digits and . _ / -"; exit 1
+          fi
+          if ! [[ "$IN_API" =~ ^[0-9]{2}$ ]] || (( 10#$IN_API < 26 )); then
+            echo "::error::api_level must be a two-digit number, 26 or more (29 = Android 10)"; exit 1
+          fi
+          if ! [[ "$IN_NDK" =~ ^r[0-9]{2}[a-z]?$ ]]; then
+            echo "::error::ndk must look like r29 or r27c"; exit 1
+          fi
+          {
+            echo "MESA_REF=$IN_MESA_REF"
+            echo "API=$IN_API"
+            echo "NDK_NAME=$IN_NDK"
+            echo "OUT_DIR=$GITHUB_WORKSPACE/out"
+          } >> "$GITHUB_ENV"
+
+      - name: Install build tools
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends \
+            build-essential flex bison glslang-tools pkg-config python3-venv zip unzip curl git
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet meson ninja mako pyyaml packaging
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install Android NDK
+        run: |
+          zip_name="android-ndk-${NDK_NAME}-linux.zip"
+          curl -fsSL --retry 3 --retry-delay 5 \
+            -o "$RUNNER_TEMP/$zip_name" "https://dl.google.com/android/repository/$zip_name"
+          unzip -q "$RUNNER_TEMP/$zip_name" -d "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/$zip_name"
+          ndk_root="$RUNNER_TEMP/android-ndk-$NDK_NAME"
+          test -x "$ndk_root/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android${API}-clang"
+          echo "NDK_ROOT=$ndk_root" >> "$GITHUB_ENV"
+
+      - name: Get Mesa source
+        run: |
+          retry() {
+            local n
+            for n in 1 2 3; do
+              "$@" && return 0
+              echo "attempt $n failed: $*" >&2
+              sleep $((n * 10))
+            done
+            return 1
+          }
+          resolve_ref() {
+            if [ "$MESA_REF" = "latest-stable" ]; then
+              retry git ls-remote --tags --refs "$MESA_URL" \
+                | sed -n 's|.*refs/tags/\(mesa-[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
+                | sort -V | tail -n 1
+            else
+              printf '%s\n' "$MESA_REF"
+            fi
+          }
+          ref="$(resolve_ref)"
+          if [ -z "$ref" ]; then
+            echo "::error::Could not work out which Mesa ref to build"; exit 1
+          fi
+          echo "Building Mesa ref: $ref"
+          git init -q mesa
+          git -C mesa remote add origin "$MESA_URL"
+          retry git -C mesa fetch -q --depth 1 origin "$ref"
+          git -C mesa checkout -q FETCH_HEAD
+          full="$(git -C mesa rev-parse HEAD)"
+          ver="$(tr -d '[:space:]' < mesa/VERSION 2>/dev/null || true)"
+          {
+            echo "MESA_RESOLVED=$ref"
+            echo "MESA_FULL=$full"
+            echo "MESA_SHORT=${full:0:10}"
+            echo "MESA_VER=${ver:-unknown}"
+          } >> "$GITHUB_ENV"
+
+      - name: Build Turnip
+        env:
+          EXTRA_MESON_ARGS: ${{ inputs.extra_meson_args }}
+        run: |
+          bin="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          mkdir -p "$RUNNER_TEMP/empty-pkgconfig"
+          cat > mesa/cross-android.ini <<EOF
+          [binaries]
+          c = '$bin/aarch64-linux-android$API-clang'
+          cpp = ['$bin/aarch64-linux-android$API-clang++', '-fno-exceptions', '-fno-unwind-tables', '-fno-asynchronous-unwind-tables', '--start-no-unused-arguments', '-static-libstdc++', '--end-no-unused-arguments']
+          ar = '$bin/llvm-ar'
+          strip = '$bin/llvm-strip'
+          c_ld = '$bin/ld.lld'
+          cpp_ld = '$bin/ld.lld'
+          pkg-config = ['env', 'PKG_CONFIG_LIBDIR=$RUNNER_TEMP/empty-pkgconfig', 'pkg-config']
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'armv8'
+          endian = 'little'
+          EOF
+
+          read -r -a extra <<< "${EXTRA_MESON_ARGS:-}"
+          cd mesa || exit 1
+
+          # Mesa's options come and go between versions. One this version no longer has is left
+          # out with a warning (meson would stop on it); the three the driver cannot work without
+          # stop the build with a clear message instead.
+          opts=(
+            -Dplatforms=android
+            -Dplatform-sdk-version="$API"
+            -Dandroid-stub=true
+            -Dandroid-libbacktrace=disabled
+            -Dgallium-drivers=
+            -Dvulkan-drivers=freedreno
+            -Dfreedreno-kmds=kgsl
+            -Dvulkan-beta=true
+            -Dvideo-codecs=
+            -Degl=disabled
+          )
+          optfile=""
+          for f in meson.options meson_options.txt; do
+            if [ -f "$f" ]; then optfile="$f"; break; fi
+          done
+          known=""
+          if [ -n "$optfile" ]; then
+            known="$(python3 - "$optfile" <<'PY'
+          import re, sys
+          text = open(sys.argv[1]).read()
+          print("\n".join(sorted(set(re.findall(r"""option\(\s*['"]([^'"]+)['"]""", text)))))
+          PY
+          )"
+          fi
+          args=()
+          for o in "${opts[@]}"; do
+            key="${o#-D}"; key="${key%%=*}"
+            if [ -z "$known" ] || grep -qxF -- "$key" <<< "$known"; then
+              args+=("$o")
+              continue
+            fi
+            case "$key" in
+              platforms|vulkan-drivers|freedreno-kmds)
+                echo "::error::This Mesa version has no '$key' option, so this workflow needs an update"; exit 1 ;;
+              *)
+                echo "::warning::This Mesa version has no '$key' option, leaving it out" ;;
+            esac
+          done
+
+          meson setup build \
+            --cross-file cross-android.ini \
+            --prefix "$PWD/install" \
+            --libdir lib \
+            -Dbuildtype=release \
+            -Dstrip=true \
+            "${args[@]}" \
+            "${extra[@]}"
+          ninja -C build install
+
+          lib="$(find install -name libvulkan_freedreno.so -print -quit)"
+          if [ -z "$lib" ]; then
+            echo "::error::The build finished but libvulkan_freedreno.so was not installed"; exit 1
+          fi
+          # Without the KGSL backend the driver cannot open the GPU on an Android phone.
+          if ! grep -aq 'kgsl' "$lib"; then
+            echo "::error::libvulkan_freedreno.so has no KGSL backend, so it cannot work on Android"; exit 1
+          fi
+          {
+            echo "BUILD_DIR=$PWD/build"
+            echo "LIB_PATH=$PWD/$lib"
+          } >> "$GITHUB_ENV"
+
+      - name: Check the driver against Android ${{ inputs.api_level }}
+        run: |
+          llvm="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64"
+          nm="${CHECK_NM:-$llvm/bin/llvm-nm}"
+          readelf="${CHECK_READELF:-$llvm/bin/llvm-readelf}"
+          syslibs="${CHECK_SYSLIBS:-$llvm/sysroot/usr/lib/aarch64-linux-android/$API}"
+          mkdir -p "$OUT_DIR"
+          report="$OUT_DIR/android-check.txt"
+          tmp="$(mktemp -d)"
+
+          {
+            echo "Library: $(basename "$LIB_PATH"), $(stat -c %s "$LIB_PATH") bytes"
+            "$readelf" -h "$LIB_PATH" | grep -E 'Class:|Machine:|Type:' || true
+            echo
+            echo "Libraries it needs at run time:"
+            "$readelf" -d "$LIB_PATH" | sed -n 's/.*Shared library: \[\(.*\)\]/  \1/p'
+          } > "$report"
+
+          if [ ! -d "$syslibs" ]; then
+            echo "::warning::The NDK has no stub libraries for API $API, symbol check skipped"
+            echo "" >> "$report"
+            echo "Symbol check skipped: no NDK stub libraries for API $API." >> "$report"
+            echo "ANDROID_CHECK_MISSING=skipped" >> "$GITHUB_ENV"
+            exit 0
+          fi
+
+          # Symbols a device offers at this API level: the NDK stubs of the libraries the
+          # driver links (libc, libm and libdl always count) ...
+          needed="$("$readelf" -d "$LIB_PATH" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p')"
+          : > "$tmp/have.raw"
+          # shellcheck disable=SC2086
+          for n in libc.so libm.so libdl.so $needed; do
+            if [ -f "$syslibs/$n" ]; then
+              "$nm" -D --defined-only "$syslibs/$n" | awk 'NF >= 2 {print $NF}' >> "$tmp/have.raw"
+            fi
+          done
+          # ... and the stand-ins Mesa builds for platform libraries the NDK lacks (libcutils,
+          # libsync, ...): the device's own copies are used at run time, so they are not checked.
+          if [ -n "${BUILD_DIR:-}" ] && [ -d "$BUILD_DIR" ]; then
+            find "$BUILD_DIR" -path '*android_stub*' -name '*.so' -print0 |
+              while IFS= read -r -d '' f; do
+                "$nm" -D --defined-only "$f" | awk 'NF >= 2 {print $NF}' >> "$tmp/have.raw"
+              done
+          fi
+          sed 's/@.*//' "$tmp/have.raw" | LC_ALL=C sort -u > "$tmp/have"
+          "$nm" -D --undefined-only "$LIB_PATH" | awk '$1 == "U" {print $2}' | sed 's/@.*//' | LC_ALL=C sort -u > "$tmp/want"
+          LC_ALL=C comm -23 "$tmp/want" "$tmp/have" > "$tmp/missing"
+
+          count="$(wc -l < "$tmp/missing" | tr -d ' ')"
+          {
+            echo
+            if [ "$count" -eq 0 ]; then
+              echo "OK: every symbol the driver imports exists in the Android API $API libraries."
+            else
+              echo "$count symbol(s) the driver imports are not in the Android API $API libraries."
+              echo "They came with a newer Android, so the driver may fail to load on API $API:"
+              sed 's/^/  /' "$tmp/missing"
+            fi
+          } >> "$report"
+          cat "$report"
+          echo "ANDROID_CHECK_MISSING=$count" >> "$GITHUB_ENV"
+          if [ "$count" -gt 0 ]; then
+            echo "::warning title=Android API $API::$count imported symbol(s) are newer than API $API; see android-check.txt"
+          fi
+
+      - name: Package the driver zip
+        run: |
+          name="Turnip-${MESA_VER}-${MESA_SHORT}-api${API}"
+          name="$(printf '%s' "$name" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-64)"
+          pkg="$OUT_DIR/pkg"
+          mkdir -p "$pkg"
+          cp "$LIB_PATH" "$pkg/libvulkan_freedreno.so"
+
+          DRIVER_NAME="$name" PKG_DIR="$pkg" python3 - <<'PY'
+          import json, os
+          e = os.environ
+          meta = {
+              "schemaVersion": 1,
+              "name": e["DRIVER_NAME"],
+              "description": "Mesa %s (Turnip %s, built for Android API %s and newer)" % (e["MESA_FULL"], e["MESA_VER"], e["API"]),
+              "author": e.get("GITHUB_REPOSITORY_OWNER", ""),
+              "packageVersion": "1",
+              "vendor": "Mesa",
+              "driverVersion": "Mesa %s (git-%s)" % (e["MESA_VER"], e["MESA_SHORT"]),
+              "minApi": int(e["API"]),
+              "libraryName": "libvulkan_freedreno.so",
+          }
+          with open(os.path.join(e["PKG_DIR"], "meta.json"), "w") as f:
+              json.dump(meta, f, indent=2)
+              f.write("\n")
+          PY
+
+          zip_path="$OUT_DIR/$name.zip"
+          (cd "$pkg" && zip -q -9 -X "$zip_path" meta.json libvulkan_freedreno.so)
+          sha="$(sha256sum "$zip_path" | cut -d' ' -f1)"
+          size="$(stat -c %s "$zip_path")"
+          {
+            echo "DRIVER_NAME=$name"
+            echo "DRIVER_ZIP=$zip_path"
+            echo "DRIVER_SHA=$sha"
+          } >> "$GITHUB_ENV"
+
+          cat >> "$GITHUB_STEP_SUMMARY" <<EOF
+          ### $name
+
+          | | |
+          |---|---|
+          | Mesa | $MESA_VER (ref $MESA_RESOLVED, commit $MESA_SHORT) |
+          | Built for | Android API $API and newer |
+          | Zip | $name.zip ($size bytes) |
+          | SHA-256 | $sha |
+          | Symbols newer than API $API | ${ANDROID_CHECK_MISSING:-unknown} |
+
+          Install in Cherry Native: Settings > GPU driver > Install... > Pick a zip..., then pick the driver in the list.
+          EOF
+
+      - name: Upload the driver (the download is the driver zip itself)
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.DRIVER_NAME }}
+          path: |
+            out/pkg/meta.json
+            out/pkg/libvulkan_freedreno.so
+          if-no-files-found: error
+
+      - name: Upload the Android check report
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-check-report
+          path: out/android-check.txt
+          if-no-files-found: error
+
+      - name: Upload the meson log if the build failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: meson-log
+          path: mesa/build/meson-logs/meson-log.txt
+          if-no-files-found: ignore
+
+      - name: Publish a release
+        if: ${{ inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          tag="$(printf '%s' "turnip-${MESA_VER}-${MESA_SHORT}-api${API}" | tr -c 'A-Za-z0-9._-' '_')"
+          cat > "$OUT_DIR/notes.md" <<EOF
+          Turnip (Mesa) for Adreno GPUs, built for Android API $API and newer (29 = Android 10).
+
+          - Mesa: $MESA_VER (ref $MESA_RESOLVED, commit $MESA_FULL)
+          - SHA-256 of the zip: $DRIVER_SHA
+          - Symbols newer than API $API: ${ANDROID_CHECK_MISSING:-unknown} (details in android-check.txt)
+
+          Install in Cherry Native: Settings > GPU driver > Install... > Pick a zip..., choose this zip,
+          then pick the driver in the list. Settings > Readiness check shows which driver ran.
+
+          Made by the Build Turnip workflow. Not tested on a device by the workflow itself.
+          EOF
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" "$DRIVER_ZIP" "$OUT_DIR/android-check.txt" --clobber
+          else
+            gh release create "$tag" "$DRIVER_ZIP" "$OUT_DIR/android-check.txt" \
+              --title "$DRIVER_NAME" --notes-file "$OUT_DIR/notes.md" --target "$GITHUB_SHA"
+          fi
